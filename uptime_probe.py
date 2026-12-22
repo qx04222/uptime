@@ -10,14 +10,18 @@ This repo is PUBLIC so its GHA minutes are free. Privacy model:
   ISSUE_REPO, written via the fine-grained PAT in GH_TOKEN (issues r/w on that
   repo only). Without the token, issue tracking is skipped and only Lark fires.
 
-A site is UP on any HTTP response < 500 (2xx/3xx/4xx all mean "server answered").
-DOWN = connection error, timeout, or 5xx. Always exits 0 — outages are reported
+A site is UP only on a 2xx/3xx final status (redirects are followed). A 4xx is DOWN:
+a stopped or unbound service answers 404. A failed probe is retried once.
+Outages and recoveries are announced per site; which sites are already down is kept
+in the rolling issue's body. Always exits 0 — outages are reported
 via issue/Lark, not run status, so the public run history reveals nothing.
 """
 import json
 import os
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -25,6 +29,9 @@ TARGETS_FILE = os.path.join(HERE, "monitor_targets.json")
 ISSUE_TITLE = "[Uptime] sites down"
 REPO = os.environ.get("ISSUE_REPO", "qx04222/railway-audit")
 TIMEOUT = 15
+RETRY_DELAY = 5
+STATE_PREFIX = "<!-- uptime-down:"
+STATE_SUFFIX = " -->"
 
 
 def load_targets():
@@ -37,17 +44,26 @@ def load_targets():
     return []
 
 
-def probe(url):
+def probe_once(url):
     """Return (ok, detail)."""
     req = urllib.request.Request(url, method="GET", headers={"User-Agent": "fleet-uptime/1.0"})
     try:
         r = urllib.request.urlopen(req, timeout=TIMEOUT)
         code = r.status
-        return (code < 500, f"HTTP {code}")
     except urllib.error.HTTPError as e:
-        return (e.code < 500, f"HTTP {e.code}")
+        code = e.code
     except Exception as e:  # noqa: BLE001 — any connection/timeout error = down
         return (False, type(e).__name__)
+    return (200 <= code < 400, f"HTTP {code}")
+
+
+def probe(url):
+    """probe_once, retried once after RETRY_DELAY before a site counts as down."""
+    ok, detail = probe_once(url)
+    if ok:
+        return ok, detail
+    time.sleep(RETRY_DELAY)
+    return probe_once(url)
 
 
 def gh(args, capture=True):
@@ -63,70 +79,100 @@ def have_issue_token():
 
 
 def find_open_issue():
+    """Return (number, body) of the rolling issue, or (None, "")."""
     rc, out = gh(["issue", "list", "--repo", REPO, "--state", "open",
-                  "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title",
-                  "--jq", f'[.[] | select(.title=="{ISSUE_TITLE}")][0].number // empty'])
-    return out if (rc == 0 and out) else None
+                  "--search", f'"{ISSUE_TITLE}" in:title', "--json", "number,title,body",
+                  "--jq", f'[.[] | select(.title=="{ISSUE_TITLE}")][0] // empty'])
+    if rc != 0 or not out:
+        return None, ""
+    issue = json.loads(out)
+    return str(issue["number"]), issue.get("body") or ""
+
+
+def issue_body(down):
+    lines = [f"🔴 {lbl} — {detail}\n  {url}" for lbl, url, detail in down]
+    state = json.dumps([lbl for lbl, _u, _d in down], ensure_ascii=False)
+    return ("**站点不可达**（自动探活，恢复后自动关闭）：\n\n" + "\n".join(lines)
+            + f"\n\n{STATE_PREFIX}{state}{STATE_SUFFIX}")
+
+
+def down_labels(body):
+    """Labels the rolling issue already reports as down."""
+    for line in body.splitlines():
+        if line.startswith(STATE_PREFIX) and line.endswith(STATE_SUFFIX):
+            try:
+                return json.loads(line[len(STATE_PREFIX):-len(STATE_SUFFIX)])
+            except ValueError:
+                break
+    # Issues written before the state marker existed: "🔴 label — detail".
+    return [line[2:].rsplit(" — ", 1)[0] for line in body.splitlines() if line.startswith("🔴 ")]
+
+
+def notify(title, lines, color, url=None):
+    try:
+        sys.path.insert(0, HERE)
+        import lark_notify
+        lark_notify._send_card(lark_notify._build_card(title, lines, color=color, url=url))
+    except Exception as e:  # noqa: BLE001
+        print("notify skipped:", e)
+
+
+def create_issue(body):
+    args = ["issue", "create", "--repo", REPO, "--title", ISSUE_TITLE, "--body", body,
+            "--label", "uptime"]
+    rc, url = gh(args)
+    if rc != 0:
+        gh(["label", "create", "uptime", "--repo", REPO, "--color", "B60205"])
+        rc, url = gh(args)
+    return url if rc == 0 else None
 
 
 def main():
     dry = "--dry-run" in sys.argv
     urls = load_targets()
-    down = []
+    down, up_labels = [], set()
     for u in urls:
         ok, detail = probe(u["url"])
         status = "UP" if ok else "DOWN"
         # label only — this log is public
         print(f"  {status:4} {u['label']:20} ({detail})")
-        if not ok:
+        if ok:
+            up_labels.add(u["label"])
+        else:
             down.append((u["label"], u["url"], detail))
 
-    use_issues = have_issue_token() and not dry
-    existing = find_open_issue() if use_issues else None
-
-    if not down:
-        if existing:
-            gh(["issue", "comment", existing, "--repo", REPO,
-                "--body", "✅ 全部恢复 — 自动关闭。"])
-            gh(["issue", "close", existing, "--repo", REPO, "--reason", "completed"])
-            print(f"all recovered → closed issue #{existing}")
-        else:
-            print("all sites up")
-        return
-
-    lines = [f"🔴 {lbl} — {detail}\n  {url}" for lbl, url, detail in down]
-    body = "**站点不可达**（自动探活，恢复后自动关闭）：\n\n" + "\n".join(lines)
     if dry:
-        print("\n--- would report ---\n" + body)
+        print("\n--- would report as down ---\n" + ("\n".join(f"{l} — {d}" for l, _u, d in down) or "none"))
         return
+
+    use_issues = have_issue_token()
+    if not use_issues:
+        print("no GH_TOKEN — skipping issue tracking (notification only, repeats every run)")
+    existing, old_body = find_open_issue() if use_issues else (None, "")
+    previous = down_labels(old_body)
+    new = [(lbl, detail) for lbl, _u, detail in down if lbl not in previous]
+    recovered = [lbl for lbl in previous if lbl in up_labels]
 
     issue_url = None
-    new_outage = existing is None
     if use_issues:
-        if existing:
-            gh(["issue", "edit", existing, "--repo", REPO, "--body", body])
-        else:
-            rc, issue_url = gh(["issue", "create", "--repo", REPO, "--title", ISSUE_TITLE,
-                                "--body", body, "--label", "uptime"])
-            if rc != 0:
-                gh(["label", "create", "uptime", "--repo", REPO, "--color", "B60205"])
-                rc, issue_url = gh(["issue", "create", "--repo", REPO, "--title", ISSUE_TITLE,
-                                    "--body", body, "--label", "uptime"])
-    else:
-        print("no GH_TOKEN — skipping issue tracking (Lark only)")
+        if new and existing:
+            gh(["issue", "comment", existing, "--repo", REPO,
+                "--body", "\n".join(f"🔴 新增宕机：{lbl} — {detail}" for lbl, detail in new)])
+        if recovered:
+            gh(["issue", "comment", existing, "--repo", REPO,
+                "--body", "\n".join(f"✅ 已恢复：{lbl}" for lbl in recovered)])
+        if down and existing:
+            gh(["issue", "edit", existing, "--repo", REPO, "--body", issue_body(down)])
+        elif down:
+            issue_url = create_issue(issue_body(down))
+        elif existing:
+            gh(["issue", "close", existing, "--repo", REPO, "--reason", "completed"])
 
-    # Lark only on a NEW outage (not every probe while still down)
-    if new_outage:
-        try:
-            sys.path.insert(0, HERE)
-            import lark_notify
-            card = lark_notify._build_card(
-                "🔴 站点宕机", [f"{lbl} — {detail}" for lbl, _u, detail in down],
-                color="red", url=issue_url or None)
-            lark_notify._send_card(card, dedup_key="uptime-down", repeat_interval_hours=1)
-        except Exception as e:  # noqa: BLE001
-            print("lark skipped:", e)
-    print(f"{len(down)} down → " + (f"issue {'updated' if existing else 'opened'}" if use_issues else "lark notified"))
+    if new:
+        notify("🔴 站点宕机", [f"{lbl} — {detail}" for lbl, detail in new], "red", issue_url)
+    if recovered:
+        notify("✅ 站点恢复", recovered, "green")
+    print(f"{len(down)} down, {len(new)} newly down, {len(recovered)} recovered")
 
 
 if __name__ == "__main__":
